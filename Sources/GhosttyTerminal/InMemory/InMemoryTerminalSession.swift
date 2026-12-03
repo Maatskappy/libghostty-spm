@@ -280,7 +280,8 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
     /// a write a paused renderer has stalled. The program that asked has
     /// given up by then (tmux's attach waits five seconds), and some, tmux
     /// among them, pass a late answer on to the shell as typed keys.
-    /// `nil`, the default, answers everything.
+    /// `nil`, the default, answers everything. Set it before the first
+    /// ``receive(_:)``: bytes received without an age carry no read time.
     public func setOutputReplayAge(_ age: TimeInterval?) {
         surfaceAccess.setReplayAge(age)
     }
