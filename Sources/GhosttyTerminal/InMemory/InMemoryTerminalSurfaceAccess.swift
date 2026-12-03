@@ -14,9 +14,17 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         qos: .userInitiated,
     )
     private let write: Write
+    /// Parses like `write` but sends no protocol replies
+    /// (`ghostty_surface_write_buffer_replay`).
+    private let replayWrite: Write
     private let processExit: ProcessExit
     private let tick: Tick
     private let free: Free
+    private let now: @Sendable () -> TimeInterval
+    /// Output that has waited at least this long since the host read it is
+    /// parsed as replay: whoever asked a query in it has stopped waiting, and
+    /// a late answer would reach the PTY as typed input. `nil` answers all.
+    private var replayAge: TimeInterval?
 
     private var surface: ghostty_surface_t?
     /// Prevents the caller from freeing a surface while a C operation uses it.
@@ -87,14 +95,24 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
 
     init(
         write: @escaping Write,
+        replayWrite: Write? = nil,
         processExit: @escaping ProcessExit,
         tick: @escaping Tick,
         free: @escaping Free = { ghostty_surface_free($0) },
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     ) {
         self.write = write
+        self.replayWrite = replayWrite ?? write
         self.processExit = processExit
         self.tick = tick
         self.free = free
+        self.now = now
+    }
+
+    func setReplayAge(_ age: TimeInterval?) {
+        condition.lock()
+        replayAge = age
+        condition.unlock()
     }
 
     func setSurface(_ surface: ghostty_surface_t?) {
@@ -191,10 +209,12 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
         return surface
     }
 
-    func enqueueWrite(_ data: Data) {
+    func enqueueWrite(_ data: Data, arrivedAt: TimeInterval? = nil) {
         condition.lock()
+        // Arrival only matters with a replay age; skip the clock without one.
+        let arrivedAt = arrivedAt ?? (replayAge == nil ? nil : now())
         if surface == nil {
-            operations.appendCoalescing(data)
+            operations.appendCoalescing(data, arrivedAt: arrivedAt)
             if operations.writeByteCount > Self.pendingWriteByteLimit {
                 pendingTrimOwed = true
                 if operations.writeByteCount > 2 * Self.pendingWriteByteLimit {
@@ -202,7 +222,7 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
                 }
             }
         } else {
-            operations.append(.write(data))
+            operations.append(.write(data), arrivedAt: arrivedAt)
             scheduleDrain()
         }
         let backlogChange = takeBacklogChange()
@@ -334,18 +354,19 @@ final class InMemoryTerminalSurfaceAccess: @unchecked Sendable {
     /// False once nothing is left to hand over, with the drain unscheduled.
     private func drainOne() -> Bool {
         condition.lock()
-        guard let surface, let operation = operations.popFirst() else {
+        guard let surface, let (operation, arrivedAt) = operations.popFirstEntry() else {
             isDrainScheduled = false
             condition.unlock()
             return false
         }
         activeOperations[surface, default: 0] += 1
+        let replay = if let replayAge, let arrivedAt { now() - arrivedAt >= replayAge } else { false }
         condition.unlock()
 
         defer { finishOperation(on: surface) }
         switch operation {
         case let .write(data):
-            write(surface, data)
+            (replay ? replayWrite : write)(surface, data)
         case let .processExit(exitCode, runtimeMilliseconds):
             processExit(surface, exitCode, runtimeMilliseconds)
         }
