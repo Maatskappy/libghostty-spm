@@ -16,6 +16,9 @@ struct InMemoryTerminalPendingOperations {
         var operation: Operation
         /// The newest append this entry holds; a coalesced write holds several.
         var sequence: Int
+        /// When the host first read the oldest byte of a write, on the
+        /// `ProcessInfo.systemUptime` clock; `nil` for a process exit.
+        var arrivedAt: TimeInterval?
     }
 
     /// Consumed and trimmed slots are `nil` until compaction drops them, so
@@ -33,31 +36,44 @@ struct InMemoryTerminalPendingOperations {
         count == 0
     }
 
-    mutating func append(_ operation: Operation) {
+    mutating func append(_ operation: Operation, arrivedAt: TimeInterval? = nil) {
         if case let .write(data) = operation {
             writeByteCount += data.count
         }
         appendedSequence += 1
-        storage.append(Entry(operation: operation, sequence: appendedSequence))
+        storage.append(Entry(operation: operation, sequence: appendedSequence, arrivedAt: arrivedAt))
         count += 1
     }
 
     /// Appends to the newest entry when it is a write, so a detached flood
     /// stays one entry. The slot is cleared first so the append is in place.
-    mutating func appendCoalescing(_ data: Data) {
+    /// The merged entry keeps the earlier arrival time.
+    mutating func appendCoalescing(_ data: Data, arrivedAt: TimeInterval? = nil) {
         let last = storage.count - 1
         guard last >= head, case var .write(merged)? = storage[last]?.operation else {
-            append(.write(data))
+            append(.write(data), arrivedAt: arrivedAt)
             return
+        }
+        // Only the time is kept from the old entry: holding the entry would
+        // keep a second reference to its bytes, and the append would copy.
+        let kept = storage[last]?.arrivedAt
+        let earliest = switch (kept, arrivedAt) {
+        case let (kept?, new?): min(kept, new)
+        default: kept ?? arrivedAt
         }
         storage[last] = nil
         merged.append(data)
         appendedSequence += 1
-        storage[last] = Entry(operation: .write(merged), sequence: appendedSequence)
+        storage[last] = Entry(operation: .write(merged), sequence: appendedSequence, arrivedAt: earliest)
         writeByteCount += data.count
     }
 
     mutating func popFirst() -> Operation? {
+        popFirstEntry()?.operation
+    }
+
+    /// The oldest operation and when its bytes arrived.
+    mutating func popFirstEntry() -> (operation: Operation, arrivedAt: TimeInterval?)? {
         while head < storage.count {
             let entry = storage[head]
             storage[head] = nil
@@ -69,7 +85,7 @@ struct InMemoryTerminalPendingOperations {
             }
             retiredSequence = entry.sequence
             compact()
-            return entry.operation
+            return (entry.operation, entry.arrivedAt)
         }
         compact()
         return nil
@@ -93,7 +109,7 @@ struct InMemoryTerminalPendingOperations {
                 retiredSequence = max(retiredSequence, entry.sequence)
             } else {
                 data.removeFirst(dropped)
-                storage[index] = Entry(operation: .write(Data(data)), sequence: entry.sequence)
+                storage[index] = Entry(operation: .write(Data(data)), sequence: entry.sequence, arrivedAt: entry.arrivedAt)
             }
             index += 1
         }

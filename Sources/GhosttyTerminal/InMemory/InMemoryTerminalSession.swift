@@ -41,6 +41,7 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         self.suppressesPixelOnlyResizes = suppressesPixelOnlyResizes
         surfaceAccess = InMemoryTerminalSurfaceAccess(
             write: Self.writeToSurface,
+            replayWrite: Self.replayToSurface,
             processExit: Self.reportProcessExit,
             tick: Self.tickApp,
         )
@@ -53,19 +54,23 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         resize: @escaping @Sendable (InMemoryTerminalViewport) -> Void,
         suppressesPixelOnlyResizes: Bool = false,
         surfaceWrite: @escaping InMemoryTerminalSurfaceAccess.Write,
+        surfaceReplayWrite: InMemoryTerminalSurfaceAccess.Write? = nil,
         processExit: @escaping InMemoryTerminalSurfaceAccess.ProcessExit =
             InMemoryTerminalSession.reportProcessExit,
         tick: @escaping InMemoryTerminalSurfaceAccess.Tick = { _ in },
         surfaceFree: @escaping InMemoryTerminalSurfaceAccess.Free = { _ in },
+        now: @escaping @Sendable () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
     ) {
         writeHandler = write
         resizeHandler = resize
         self.suppressesPixelOnlyResizes = suppressesPixelOnlyResizes
         surfaceAccess = InMemoryTerminalSurfaceAccess(
             write: surfaceWrite,
+            replayWrite: surfaceReplayWrite,
             processExit: processExit,
             tick: tick,
             free: surfaceFree,
+            now: now,
         )
     }
 
@@ -257,6 +262,30 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
         )
     }
 
+    /// ``receive(_:)`` for bytes the host read at `arrivedAt`
+    /// (`ProcessInfo.processInfo.systemUptime`) and held before handing them
+    /// over, so ``setOutputReplayAge(_:)`` counts their whole wait.
+    public func receive(_ data: Data, arrivedAt: TimeInterval) {
+        surfaceAccess.enqueueWrite(data, arrivedAt: arrivedAt)
+        TerminalDebugLog.log(
+            .output,
+            "terminal <- host \(TerminalDebugLog.describe(data))",
+        )
+    }
+
+    /// Parse output that reaches the terminal `age` seconds or more after the
+    /// host read it as replay (`ghostty_surface_write_buffer_replay`): the
+    /// screen updates as usual, but the terminal sends no replies to queries
+    /// in it. Output waits like this while no surface is attached, or behind
+    /// a write a paused renderer has stalled. The program that asked has
+    /// given up by then (tmux's attach waits five seconds), and some, tmux
+    /// among them, pass a late answer on to the shell as typed keys.
+    /// `nil`, the default, answers everything. Set it before the first
+    /// ``receive(_:)``: bytes received without an age carry no read time.
+    public func setOutputReplayAge(_ age: TimeInterval?) {
+        surfaceAccess.setReplayAge(age)
+    }
+
     /// Bytes passed to ``receive(_:)`` that the terminal has not parsed yet.
     ///
     /// `receive(_:)` never blocks, so a transport faster than the parser
@@ -445,6 +474,15 @@ public final class InMemoryTerminalSession: @unchecked Sendable {
                 return
             }
             ghostty_surface_write_buffer(surface, ptr, UInt(buffer.count))
+        }
+    }
+
+    private static func replayToSurface(_ surface: ghostty_surface_t, _ data: Data) {
+        data.withUnsafeBytes { buffer in
+            guard let ptr = buffer.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                return
+            }
+            ghostty_surface_write_buffer_replay(surface, ptr, UInt(buffer.count))
         }
     }
 
